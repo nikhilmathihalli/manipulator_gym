@@ -14,12 +14,33 @@ from absl import app, flags, logging
 import cv2
 import re
 import matplotlib.pyplot as plt
+from tqdm import tqdm
+import requests
+import json_numpy, json
+json_numpy.patch()
 
 from manipulator_gym.manipulator_env import ManipulatorEnv
 from manipulator_gym.interfaces.interface_service import ActionClientInterface
 from manipulator_gym.utils.gym_wrappers import ClipActionBoxBoundary, ConvertState2Proprio, ResizeObsImageWrapper
 
 from prismatic.models import load, load_vla
+import signal
+import logging
+
+class DelayedKeyboardInterrupt:
+
+    def __enter__(self):
+        self.signal_received = False
+        self.old_handler = signal.signal(signal.SIGINT, self.handler)
+                
+    def handler(self, sig, frame):
+        self.signal_received = (sig, frame)
+        logging.debug('SIGINT received. Delaying KeyboardInterrupt.')
+    
+    def __exit__(self, type, value, traceback):
+        signal.signal(signal.SIGINT, self.old_handler)
+        if self.signal_received:
+            self.old_handler(*self.signal_received)
 
 FLAGS = flags.FLAGS
 flags.DEFINE_string("ip", "localhost", "IP address of the robot server.")
@@ -30,6 +51,9 @@ flags.DEFINE_bool("show_img", False, "Whether to visualize the images or not.")
 # )
 flags.DEFINE_string("lora_adapter_dir", None, "Path to the LORA adapter directory.")
 flags.DEFINE_bool("clip_actions", False, "Clip actions to 0.02")
+flags.DEFINE_bool("use_policy_server", True, "Use the policy server.")
+flags.DEFINE_string("host", "0.0.0.0", "Host for the policy server.")
+flags.DEFINE_integer("local_port", 8000, "Port for the policy server.")
 flags.DEFINE_string(
     "dataset_stats",
     "bridge_orig",
@@ -42,21 +66,24 @@ flags.DEFINE_string(
 np.set_printoptions(precision=2, suppress=True)
 device = "cuda:0"
 
-def get_prompt(image_cv2):
+def get_prompt(env):
     prompt = input("Enter prompt. Use <...> to denote placeholders.")
 
     # Get all instances of <whatever> in the prompt
     pattern = r"<(.*?)>"
     matches = re.findall(pattern, prompt)
 
-    if len(matches == 0):
+    if len(matches) == 0:
         print("No placeholders found in prompt.")
-        return prompt
+        return prompt, {}
     else:
         for i, match in enumerate(matches):
             print(f"Placeholder {i}: {match}")
         print(f"Please select {len(matches)} pixels for the placeholders.")
         
+        image_cv2 = env.manipulator_interface.primary_img
+        image_cv2 = cv2.resize(image_cv2, (256, 256))
+
         scale = 4
         base_resized_image = cv2.resize(image_cv2.copy(), (image_cv2.shape[0]*scale, image_cv2.shape[1]*scale))
 
@@ -109,16 +136,28 @@ def get_prompt(image_cv2):
         filled_in_prompt = prompt
 
         print("Plotting points...")
-        print(f"The filled in prompt is: {filled_in_prompt}")
 
-        plt.imshow(image_cv2)
+        # plt.imshow(image_cv2)
+        # for k, (x, y) in pixel_dict_rescaled.items():
+        #     plt.scatter(x, y, color='red')
+        #     plt.text(x + 5, y, k)
+        #     filled_in_prompt = filled_in_prompt.replace(f"<{k}>", f"[{x}, {y}]")
+        # plt.show()
+
+        annotated_img = cv2.cvtColor(image_cv2.copy(), cv2.COLOR_BGR2RGB)
         for k, (x, y) in pixel_dict_rescaled.items():
-            plt.scatter(x, y, color='red')
-            plt.text(x + 5, y, k)
+            annotated_img = cv2.circle(annotated_img, (x,y), radius=3, color=color, thickness=-1)
+            annotated_img = cv2.putText(annotated_img, k, (x, y + 20), font, 
+                    fontScale, color, thickness, cv2.LINE_AA)
             filled_in_prompt = filled_in_prompt.replace(f"<{k}>", f"[{x}, {y}]")
-        plt.show()
+        
+        cv2.imshow('image', annotated_img)
+        cv2.waitKey(0) 
 
-        return filled_in_prompt
+        # close the window 
+        cv2.destroyAllWindows()
+
+        return filled_in_prompt, pixel_dict_rescaled
     
 
 
@@ -137,11 +176,13 @@ def main(_):
         env, resize_size={"image_primary": (256, 256)}
     )
 
-    vla = load_vla(
-            "",
-            hf_token="",
-            load_for_training=False,
-        ).to(device, dtype=torch.bfloat16)
+    if not FLAGS.use_policy_server:
+        # No policy server, load the model here
+        vla = load_vla(
+                "/home/will/Research/steerable-vla/models/prism-dinosiglip-224px+mx-bridge+n1+b32+x7--saturn_bridge/checkpoints/step-060000-epoch-07-loss=0.0638.pt",
+                hf_token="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",
+                load_for_training=False,
+            ).to(device, dtype=torch.bfloat16)
 
     # Load Dataset Statistics from Disk (if passing a path to a fine-tuned model)
     unnorm_key = FLAGS.dataset_stats
@@ -151,7 +192,6 @@ def main(_):
         ), "Please provide the correct dataset statistics file."
         path = os.path.expanduser(FLAGS.dataset_stats)
         print(f"Loading custom dataset statistics .json from: {path}")
-        import json
 
         with open(path, "r") as f:
             vla.norm_stats = json.load(f)
@@ -171,37 +211,77 @@ def main(_):
 
     for i in range(100):
         obs, info = env.reset()
-        
-        image = obs["image_primary"]
-        image_cv2 = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        obs, info = env.reset()
 
         episode_return = 0.0
+        
+        image = obs["image_primary"]
+        image_cv2 = image.copy() # cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        prompt = ""
 
-        prompt = get_prompt(image_cv2)
-
+        cv2.destroyAllWindows()
+        while len(prompt) == 0:
+            prompt, pixel_dict = get_prompt(env)
         print(f"Got prompt: {prompt}")
 
         # running rollouts
-        try:           
-            for i in range(100):
+                
+        for t in tqdm(range(500)):
+            try:   
                 start_time = time.time()
 
                 image = obs["image_primary"]
-                image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)  # convert to RGB
-
+                
                 if FLAGS.show_img:
-                    cv2.imshow("image", image)
+                    image_bgr = cv2.cvtColor(image.copy(), cv2.COLOR_RGB2BGR)  # convert to RGB
+                    
+                    for k, (x, y) in pixel_dict.items():
+                        image_bgr = cv2.circle(image_bgr, (x,y), radius=3, color=(255,0,0), thickness=-1)
                     # capture "r" key and reset
+
+                    cv2.imshow("image", image_bgr)
                     if cv2.waitKey(10) & 0xFF == ord("r"):
                         break
 
                 image_cond = Image.fromarray(image)
                 # inputs = processor(prompt, image_cond).to(device, dtype=torch.bfloat16)
 
-                # Predict Action (7-DoF; un-normalize for BridgeData V2)
-                action = vla.predict_action(
-                    image_cond, prompt, unnorm_key=unnorm_key, do_sample=False
-                )
+                
+
+                if FLAGS.use_policy_server:
+                    # prompt = f"A chat between a curious user and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the user's questions. USER: What action should the robot take to {instruction}? ASSISTANT:"
+
+                    # Below prompt is used for base OpenVLA, as downloaded from Huggingface
+                    # prompt = f"In: What action should the robot take to {instruction}?\nOut:"
+
+                    print("sending image to VLA")
+                    url = f"http://{FLAGS.host}:{FLAGS.local_port}/act"
+
+                    with DelayedKeyboardInterrupt():
+                        output = requests.post(
+                            url,
+                            json={
+                                    "image": json_numpy.dumps(np.array(image, dtype=np.uint8)), 
+                                    "instruction": prompt,
+                                    "unnorm_key": "bridge_orig",
+                                }
+                        ).json()
+
+                    json_output = json.loads(output)
+                    action = json_output["action"]
+
+                    print(f"Action: {action}, {type(action)}")
+
+                    action = np.array(action)
+                else:
+                    
+                    # Predict Action (7-DoF; un-normalize for BridgeData V2)
+                    action = vla.predict_action(
+                        image_cond, prompt, unnorm_key=unnorm_key, do_sample=False
+                    )
+                    
+
+                # TODO: Remove when using action chunking
                 assert (
                     len(action) == 7
                 ), f"Action size should be in x, y, z, rx, ry, rz, gripper"
@@ -211,19 +291,41 @@ def main(_):
 
                 if FLAGS.clip_actions:
                     action[:6] = np.clip(action[:6], -0.02, 0.02)
+                    # TODO: Remove when debugging
+                    action[3:6] = np.clip(action[3:6], -0.01, 0.01)
                     print(f"Clipped action: {action}")
 
                 # step env -- info contains full "chunk" of observations for logging
                 # obs only contains observation for final step of chunk
                 obs, reward, done, trunc, info = env.step(action)
+
                 episode_return += reward
 
                 if done:
                     break
 
-            print(f"Episode return: {episode_return}")
-        except KeyboardInterrupt:
-            env.reset()
+            except KeyboardInterrupt:
+                if FLAGS.use_policy_server:
+                    # Run again
+                    output = requests.post(
+                        url,
+                        json={
+                                "image": json_numpy.dumps(np.array(image, dtype=np.uint8)), 
+                                "instruction": prompt,
+                                "unnorm_key": "bridge_orig",
+                            }
+                    ).json()
+
+                cv2.destroyAllWindows()
+                print("Pausing for new user input.")
+                prompt, pixel_dict = get_prompt(env)
+                
+                if len(prompt) == 0:
+                    break
+                print(f"Got prompt: {prompt}")
+
+        print(f"Episode return: {episode_return}")
+        
 
 
 if __name__ == "__main__":
