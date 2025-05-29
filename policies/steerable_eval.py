@@ -59,6 +59,8 @@ flags.DEFINE_string(
     "bridge_orig",
     "Path to the dataset stats json file, default to brige_orig.",
 )
+flags.DEFINE_bool("use_fast", False, "Use FAST tokenizer.")
+flags.DEFINE_integer("chunk_len", 4, "chunk length for FAST tokenizer")
 # Example lora_adapter_dir: "adapter-tmp/openvla-7b+serl_demos+b4+lr-2e-05+lora-r32+dropout-0.0+q-4bit/"
 
 
@@ -160,7 +162,6 @@ def get_prompt(env):
         return filled_in_prompt, pixel_dict_rescaled
     
 
-
 def main(_):
     interface = ActionClientInterface(host=FLAGS.ip, port=FLAGS.port)
     env = ManipulatorEnv(
@@ -183,6 +184,12 @@ def main(_):
                 hf_token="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",
                 load_for_training=False,
             ).to(device, dtype=torch.bfloat16)
+        
+    if FLAGS.use_fast:
+        raise NotImplementedError("TODO: Make sure FAST tokenizer stuff is all correct.")
+        fast_tokenizer = AutoProcessor.from_pretrained("physical-intelligence/fast", trust_remote_code=True)
+        fast_tokenizer.time_horizon = 8
+        fast_tokenizer.action_dim = 7
 
     # Load Dataset Statistics from Disk (if passing a path to a fine-tuned model)
     unnorm_key = FLAGS.dataset_stats
@@ -221,7 +228,7 @@ def main(_):
         print(f"Got prompt: {prompt}")
 
         # running rollouts
-                
+        chunk_step = 0 # Only used when action chunking
         for t in tqdm(range(500)):
             try:   
                 start_time = time.time()
@@ -242,9 +249,7 @@ def main(_):
                 image_cond = Image.fromarray(image)
                 # inputs = processor(prompt, image_cond).to(device, dtype=torch.bfloat16)
 
-                
-
-                if FLAGS.use_policy_server:
+                if FLAGS.use_policy_server and not FLAGS.use_fast:
                     # prompt = f"A chat between a curious user and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the user's questions. USER: What action should the robot take to {instruction}? ASSISTANT:"
 
                     # Below prompt is used for base OpenVLA, as downloaded from Huggingface
@@ -269,25 +274,43 @@ def main(_):
                     print(f"Action: {action}, {type(action)}")
 
                     action = np.array(action)
+                elif FLAGS.use_policy_server and FLAGS.use_fast:
+                    raise NotImplementedError
+                elif not FLAGS.use_policy_server and FLAGS.use_fast:
+                    raise NotImplementedError
                 else:
-                    
                     # Predict Action (7-DoF; un-normalize for BridgeData V2)
                     action = vla.predict_action(
                         image_cond, prompt, unnorm_key=unnorm_key, do_sample=False
                     )
                     
+                if FLAGS.use_fast:
+                    raise NotImplementedError
+                    if chunk_step == 0:
+                        print('generated:', action.shape)
+                        action -= 32001
+                        actions = fast_tokenizer.decode(action.reshape(1, -1))[0]
+                        
+                    normalized_actions = actions[chunk_step]
+                    action = np.where(
+                        action_norm_mask,
+                        0.5 * (normalized_actions + 1) * (action_high - action_low) + action_low,
+                        normalized_actions,
+                    )
 
-                # TODO: Remove when using action chunking
-                assert (
-                    len(action) == 7
-                ), f"Action size should be in x, y, z, rx, ry, rz, gripper"
+                    chunk_step += 1
+                    if chunk_step >= FLAGS.chunk_len:
+                        chunk_step = 0
+                else:
+                    assert (
+                        len(action) == 7
+                    ), f"Action size should be in x, y, z, rx, ry, rz, gripper"
 
                 print("--- VLA inference took %s seconds ---" % (time.time() - start_time))
                 print(f" Step {i}: performing action: {action}")
 
                 if FLAGS.clip_actions:
                     action[:6] = np.clip(action[:6], -0.02, 0.02)
-                    # TODO: Remove when debugging
                     action[3:6] = np.clip(action[3:6], -0.01, 0.01)
                     print(f"Clipped action: {action}")
 
