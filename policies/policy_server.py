@@ -25,10 +25,10 @@ class PolicyServer:
     def __init__(self, device="cuda"):
         self.device = device
         print("Loading VLA model...")
-        # policy_path = "/home/will/Research/steerable-vla/models/prism-dinosiglip-224px+mx-bridge+n1+b32+x7--saturn_bridge/checkpoints/step-040000-epoch-04-loss=0.2107.pt"
-        # policy_path = "/home/will/Research/steerable-vla/models/prism-dinosiglip-224px+mx-bridge+n1+b32+x7--saturn_bridge/checkpoints/step-060000-epoch-07-loss=0.0638.pt"
-        # policy_path = "/home/will/Research/steerable-vla/models/prism-dinosiglip-224px+mx-bridge+n1+b32+x7--saturn_bridge/checkpoints/step-070000-epoch-08-loss=0.0925.pt"
+        
+        # Steerable
         policy_path = "/home/will/Research/steerable-vla/models/prism-dinosiglip-224px+mx-bridge+n1+b32+x7--saturn_bridge/checkpoints/step-080000-epoch-09-loss=0.0506.pt"
+        
         self.vla = load_vla(
             policy_path,
             hf_token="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",
@@ -45,12 +45,20 @@ class PolicyServer:
             if type(image) != Image:
                 image = Image.fromarray(image)
 
-            unnorm_key = payload.get("unnorm_key", None)
+            unnorm_key = payload.get("unnorm_key", "bridge_orig")
 
             # Run VLA Inference
-            action = self.vla.predict_action(image, instruction, unnorm_key=unnorm_key, do_sample=False)
+            # action, generated_ids = self.vla.predict_action(
+            #     image, instruction, unnorm_key=unnorm_key, do_sample=False,
+            #     max_new_tokens=20, add_space_in_output=False, 
+            # )
+            action, generated_ids = self.vla.predict_action(
+                image, instruction, unnorm_key=unnorm_key, do_sample=False,
+            )
+            generated = self.vla.llm_backbone.tokenizer.decode(generated_ids[0], skip_special_tokens=False)
+            print(generated)
 
-            return JSONResponse(json_numpy.dumps({"action": action}))
+            return JSONResponse(json_numpy.dumps({"action": action, "generated": generated}))
         
         except:  # noqa: E722
             logging.error(traceback.format_exc())
