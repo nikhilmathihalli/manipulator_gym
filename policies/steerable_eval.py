@@ -205,10 +205,6 @@ def main(_):
 
     print(f"Un-normalization key: {unnorm_key}")
 
-    # format the prompt
-    # prompt = f"In: What action should the robot take to {FLAGS.text_cond}?\nOut:"
-    # print(prompt)
-
     for i in range(100):
         obs, info = env.reset()
         obs, info = env.reset()
