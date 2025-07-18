@@ -61,8 +61,12 @@ flags.DEFINE_string(
 )
 flags.DEFINE_bool("use_fast", False, "Use FAST tokenizer.")
 flags.DEFINE_integer("chunk_len", 4, "chunk length for FAST tokenizer")
-# Example lora_adapter_dir: "adapter-tmp/openvla-7b+serl_demos+b4+lr-2e-05+lora-r32+dropout-0.0+q-4bit/"
 
+flags.DEFINE_string(
+    "path_to_rollouts_dir",
+    "./rollouts",
+    "Path to where rollouts are saved.",
+)
 
 # np decimal printout to 2 decimal places
 np.set_printoptions(precision=2, suppress=True)
@@ -212,7 +216,7 @@ def main(_):
 
     print(f"Un-normalization key: {unnorm_key}")
 
-    for i in range(100):
+    for ep_idx in range(100):
         obs, info = env.reset()
         obs, info = env.reset()
 
@@ -229,10 +233,12 @@ def main(_):
 
         # running rollouts
         chunk_step = 0 # Only used when action chunking
+        images = []
+        commands = {}
+
         for t in tqdm(range(500)):
             try:   
                 start_time = time.time()
-
                 image = obs["image_primary"]
                 
                 if FLAGS.show_img:
@@ -247,6 +253,11 @@ def main(_):
                         break
 
                 image_cond = Image.fromarray(image)
+                images.append(image_cond)
+                commands[t] = {
+                    "prompt": prompt,
+                    "pixel_dict": pixel_dict
+                }
                 # inputs = processor(prompt, image_cond).to(device, dtype=torch.bfloat16)
 
                 if FLAGS.use_policy_server and not FLAGS.use_fast:
@@ -307,7 +318,7 @@ def main(_):
                     ), f"Action size should be in x, y, z, rx, ry, rz, gripper"
 
                 print("--- VLA inference took %s seconds ---" % (time.time() - start_time))
-                print(f" Step {i}: performing action: {action}")
+                print(f" Step {t}: performing action: {action}")
 
                 if FLAGS.clip_actions:
                     action[:6] = np.clip(action[:6], -0.02, 0.02)
@@ -344,7 +355,20 @@ def main(_):
                 print(f"Got prompt: {prompt}")
 
         print(f"Episode return: {episode_return}")
-        
+        save = input("Save rollout? Type n to not save, anything else to save.")
+
+        if save != "n":
+            # Save the rollout
+            timestamp = time.strftime("%Y%m%d-%H%M%S")
+            rollout_dir = os.path.join(FLAGS.path_to_rollouts_dir, f"{ep_idx}-{timestamp}")
+            
+            print(f"Saving rollout to {rollout_dir}")
+            os.makedirs(os.path.join(rollout_dir, "images"), exist_ok=True)
+            for i, image in enumerate(images):
+                image.save(os.path.join(rollout_dir, "images", f"{i}.png"))
+
+            with open(os.path.join(rollout_dir, "commands.json"), "w") as f:
+                json.dump(commands, f)
 
 
 if __name__ == "__main__":
