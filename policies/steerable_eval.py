@@ -1,14 +1,11 @@
 """
 This script to eval OpenVLA model on bridge data robot setup.
 """
-
-from transformers import AutoModelForVision2Seq, AutoProcessor
 from PIL import Image
 
 import os
-import torch
+
 import time
-import peft
 import numpy as np
 from absl import app, flags, logging
 import cv2
@@ -23,7 +20,7 @@ from manipulator_gym.manipulator_env import ManipulatorEnv
 from manipulator_gym.interfaces.interface_service import ActionClientInterface
 from manipulator_gym.utils.gym_wrappers import ClipActionBoxBoundary, ConvertState2Proprio, ResizeObsImageWrapper
 
-from prismatic.models import load, load_vla
+
 import signal
 import logging
 
@@ -72,8 +69,71 @@ flags.DEFINE_string(
 np.set_printoptions(precision=2, suppress=True)
 device = "cuda:0"
 
+def save_outcome(prompts_list, evaluation_log, outcomes_file="outcomes.txt"):
+    """Save a series of prompts, evaluations, and outcomes to outcomes.txt"""
+    if len(prompts_list) == 0:
+        print("No prompts to save.")
+        return
+    
+    task_goal = input("What was your main task goal? ").strip()
+    success = input("Was this series of commands successful? (y/n): ").strip().lower()
+    success_status = "success" if success == "y" else "failure"
+    
+    # Ask for failure explanation if it failed
+    failure_explanation = ""
+    if success_status == "failure":
+        failure_explanation = input("Why did it go wrong? Please explain: ").strip()
+    
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    
+    # Format: comprehensive log with all events
+    with open(outcomes_file, "a") as f:
+        f.write(f"\n{'='*80}\n")
+        f.write(f"Timestamp: {timestamp}\n")
+        f.write(f"Success: {success_status}\n")
+        f.write(f"Task Goal: {task_goal}\n")
+        if failure_explanation:
+            f.write(f"Failure Explanation: {failure_explanation}\n")
+        f.write(f"Number of commands: {len(prompts_list)}\n")
+        f.write(f"\n--- COMMAND HISTORY ---\n")
+        for i, prompt_info in enumerate(prompts_list, 1):
+            prompt_text = prompt_info.get("prompt", "")
+            pixel_dict = prompt_info.get("pixel_dict", {})
+            step_num = prompt_info.get("step", "N/A")
+            timestamp_cmd = prompt_info.get("timestamp", "")
+            if pixel_dict:
+                f.write(f"  {i}. Step {step_num} [{timestamp_cmd}]: {prompt_text} (pixels: {pixel_dict})\n")
+            else:
+                f.write(f"  {i}. Step {step_num} [{timestamp_cmd}]: {prompt_text}\n")
+        
+        # Write all evaluation events
+        if evaluation_log:
+            f.write(f"\n--- EVALUATION HISTORY ---\n")
+            for event in evaluation_log:
+                event_type = event.get("type", "unknown")
+                step_num = event.get("step", "N/A")
+                timestamp_evt = event.get("timestamp", "")
+                response = event.get("response", "")
+                if event_type == "direction_check":
+                    f.write(f"  Step {step_num} [{timestamp_evt}]: Direction Check - Response: '{response}'\n")
+                elif event_type == "keyboard_interrupt":
+                    f.write(f"  Step {step_num} [{timestamp_evt}]: Keyboard Interrupt - User paused execution\n")
+        
+        f.write(f"\n{'='*80}\n")
+    
+    print(f"Outcome saved to {outcomes_file}")
+    return success_status
+
 def get_prompt(env):
-    prompt = input("Enter prompt. Use <...> to denote placeholders.")
+    prompt = input("Enter prompt. Use <...> to denote placeholders. (Type 'save' to save current series, 'reset' to return to starting position): ")
+
+    # Check if user wants to save
+    if prompt.strip().lower() == "save":
+        return "save", None
+    
+    # Check if user wants to reset
+    if prompt.strip().lower() == "reset":
+        return "reset", None
 
     # Get all instances of <whatever> in the prompt
     pattern = r"<(.*?)>"
@@ -182,10 +242,12 @@ def main(_):
     )
 
     if not FLAGS.use_policy_server:
+        import torch
+        from prismatic.models import load, load_vla
         # No policy server, load the model here
         vla = load_vla(
                 "/home/will/Research/steerable-vla/models/prism-dinosiglip-224px+mx-bridge+n1+b32+x7--saturn_bridge/checkpoints/step-060000-epoch-07-loss=0.0638.pt",
-                hf_token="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",
+                hf_token=os.environ.get("HF_TOKEN", None),
                 load_for_training=False,
             ).to(device, dtype=torch.bfloat16)
         
@@ -225,18 +287,60 @@ def main(_):
         image = obs["image_primary"]
         image_cv2 = image.copy() # cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
         prompt = ""
+        
+        # Track all prompts given during this episode
+        prompts_history = []
+        # Track all evaluation events (direction checks, keyboard interrupts, etc.)
+        evaluation_log = []
 
         cv2.destroyAllWindows()
         while len(prompt) == 0:
             prompt, pixel_dict = get_prompt(env)
+            # Handle save command
+            if prompt == "save":
+                if len(prompts_history) > 0:
+                    save_outcome(prompts_history, evaluation_log)
+                    prompts_history = []  # Clear history after saving
+                    evaluation_log = []  # Clear evaluation log after saving
+                else:
+                    print("No prompts to save yet.")
+                prompt = ""  # Reset prompt to continue loop
+                continue
+            # Handle reset command
+            elif prompt == "reset":
+                print("Resetting environment to starting position...")
+                obs, info = env.reset()
+                prompt = ""  # Reset prompt to continue loop
+                continue
         print(f"Got prompt: {prompt}")
+        
+        # Record the first prompt with step number and timestamp
+        timestamp_cmd = time.strftime("%Y-%m-%d %H:%M:%S")
+        prompts_history.append({
+            "prompt": prompt, 
+            "pixel_dict": pixel_dict,
+            "step": 0,
+            "timestamp": timestamp_cmd
+        })
+
+        # cv2.destroyAllWindows()
+        # while len(prompt) == 0:
+        #     prompt, pixel_dict = get_prompt(env)
+        #     if prompt.strip().lower() == "reset":
+        #         print("Resetting environment...")
+        #         obs, info = env.reset()
+        #         prompt = ""
+        #         continue
+        # print(f"Got prompt: {prompt}")
 
         # running rollouts
         chunk_step = 0 # Only used when action chunking
         images = []
         commands = {}
+        steps_since_last_check = 0  # Track steps since last direction check
+        CHECK_INTERVAL = 25  # Check every 25 steps (between 20-30)
 
-        for t in tqdm(range(500)):
+        for t in tqdm(range(5000)):
             try:   
                 start_time = time.time()
                 image = obs["image_primary"]
@@ -261,13 +365,10 @@ def main(_):
                 # inputs = processor(prompt, image_cond).to(device, dtype=torch.bfloat16)
 
                 if FLAGS.use_policy_server and not FLAGS.use_fast:
-                    # prompt = f"A chat between a curious user and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the user's questions. USER: What action should the robot take to {instruction}? ASSISTANT:"
-
-                    # Below prompt is used for base OpenVLA, as downloaded from Huggingface
-                    # prompt = f"In: What action should the robot take to {instruction}?\nOut:"
+                    
 
                     print("sending image to VLA")
-                    url = f"http://{FLAGS.host}:{FLAGS.local_port}/act"
+                    url = f"http://localhost:{FLAGS.local_port}/act"
 
                     with DelayedKeyboardInterrupt():
                         output = requests.post(
@@ -330,12 +431,90 @@ def main(_):
                 obs, reward, done, trunc, info = env.step(action)
 
                 episode_return += reward
+                steps_since_last_check += 1
+
+                # Periodic direction check every CHECK_INTERVAL steps
+                if steps_since_last_check >= CHECK_INTERVAL:
+                    steps_since_last_check = 0  # Reset counter
+                    print(f"\n[Direction Check at step {t+1}] Is the robot going in the right direction?")
+                    response = input("Enter 'y' for good direction (continue), 'n' for bad direction (new prompt), or 'done' if command is complete: ").strip().lower()
+                    
+                    # Log the direction check evaluation
+                    timestamp_check = time.strftime("%Y-%m-%d %H:%M:%S")
+                    evaluation_log.append({
+                        "type": "direction_check",
+                        "step": t + 1,
+                        "timestamp": timestamp_check,
+                        "response": response
+                    })
+                    
+                    if response == "y":
+                        print("Continuing with current command...")
+                        # Continue with the current prompt
+                    elif response == "n" or response == "done":
+                        print("Getting new prompt...")
+                        # Get a new prompt
+                        cv2.destroyAllWindows()
+                        
+                        # Loop until we get a valid prompt (not "save" or "reset")
+                        while True:
+                            prompt, pixel_dict = get_prompt(env)
+                            
+                            # Handle save command
+                            if prompt == "save":
+                                if len(prompts_history) > 0:
+                                    save_outcome(prompts_history, evaluation_log)
+                                    prompts_history = []  # Clear history after saving
+                                    evaluation_log = []  # Clear evaluation log after saving
+                                else:
+                                    print("No prompts to save yet.")
+                                # Continue loop to get next prompt
+                                continue
+                            # Handle reset command
+                            elif prompt == "reset":
+                                print("Resetting environment to starting position...")
+                                obs, info = env.reset()
+                                # Continue loop to get next prompt
+                                continue
+                            
+                            if len(prompt) == 0:
+                                prompt = None
+                                break
+                            
+                            print(f"Got prompt: {prompt}")
+                            
+                            # Record the new prompt with step number and timestamp
+                            timestamp_new = time.strftime("%Y-%m-%d %H:%M:%S")
+                            prompts_history.append({
+                                "prompt": prompt, 
+                                "pixel_dict": pixel_dict,
+                                "step": t + 1,
+                                "timestamp": timestamp_new
+                            })
+                            steps_since_last_check = 0  # Reset counter for new prompt
+                            break  # Exit the while loop and continue with the action
+                        
+                        # If prompt is None, break from for loop
+                        if prompt is None:
+                            break
+                    else:
+                        print(f"Invalid response '{response}'. Continuing with current command...")
 
                 if done:
                     break
 
             except KeyboardInterrupt:
+                # Log the KeyboardInterrupt event
+                timestamp_interrupt = time.strftime("%Y-%m-%d %H:%M:%S")
+                evaluation_log.append({
+                    "type": "keyboard_interrupt",
+                    "step": t + 1,
+                    "timestamp": timestamp_interrupt,
+                    "response": "user_paused"
+                })
+                
                 if FLAGS.use_policy_server:
+                    url = f"http://localhost:{FLAGS.local_port}/act"
                     # Run again
                     output = requests.post(
                         url,
@@ -348,11 +527,49 @@ def main(_):
 
                 cv2.destroyAllWindows()
                 print("Pausing for new user input.")
-                prompt, pixel_dict = get_prompt(env)
                 
-                if len(prompt) == 0:
+                # Loop until we get a valid prompt (not "save" or "reset")
+                while True:
+                    prompt, pixel_dict = get_prompt(env)
+                    
+                    # Handle save command
+                    if prompt == "save":
+                        if len(prompts_history) > 0:
+                            save_outcome(prompts_history, evaluation_log)
+                            prompts_history = []  # Clear history after saving
+                            evaluation_log = []  # Clear evaluation log after saving
+                        else:
+                            print("No prompts to save yet.")
+                        # Continue loop to get next prompt (skip VLA request)
+                        continue
+                    # Handle reset command
+                    elif prompt == "reset":
+                        print("Resetting environment to starting position...")
+                        obs, info = env.reset()
+                        # Continue loop to get next prompt (skip VLA request)
+                        continue
+                    
+                    if len(prompt) == 0:
+                        # Break from for loop entirely
+                        prompt = None
+                        break
+                    
+                    print(f"Got prompt: {prompt}")
+                    
+                    # Record the new prompt with step number and timestamp
+                    timestamp_new = time.strftime("%Y-%m-%d %H:%M:%S")
+                    prompts_history.append({
+                        "prompt": prompt, 
+                        "pixel_dict": pixel_dict,
+                        "step": t + 1,
+                        "timestamp": timestamp_new
+                    })
+                    steps_since_last_check = 0  # Reset counter for new prompt
+                    break  # Exit the while loop and continue with the action
+                
+                # If prompt is None, we need to break from the for loop
+                if prompt is None:
                     break
-                print(f"Got prompt: {prompt}")
 
         print(f"Episode return: {episode_return}")
         save = input("Save rollout? Type n to not save, anything else to save.")

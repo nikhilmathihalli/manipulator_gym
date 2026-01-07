@@ -29,7 +29,7 @@ class PolicyServer:
         reasoner_path = "/home/will/Research/steerable-vla/models/prism-dinosiglip-224px+mx-bridge+n1+b32+x7--saturn_bridge_reasoner/checkpoints/step-080000-epoch-09-loss=0.0408.pt"
         self.vla = load_vla(
             reasoner_path,
-            hf_token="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",
+            hf_token=os.environ.get("HF_TOKEN", None),
             load_for_training=False,
         ).to(device, dtype=torch.bfloat16)
 

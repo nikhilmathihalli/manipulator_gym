@@ -31,7 +31,7 @@ class PolicyServer:
         
         self.vla = load_vla(
             policy_path,
-            hf_token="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",
+            hf_token=os.environ.get("HF_TOKEN", None),
             load_for_training=False,
         ).to(device, dtype=torch.bfloat16)
 

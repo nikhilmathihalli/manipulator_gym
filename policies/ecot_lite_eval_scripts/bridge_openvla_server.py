@@ -31,7 +31,7 @@ class PolicyServer:
         policy_path = "/home/will/Research/steerable-vla/ecot_extension_models/siglip-224px+mx-oxe-magic-soup+n8+b32+x7/checkpoints/step-152500-epoch-27-loss=0.1637.pt"
         self.vla = load_vla(
             policy_path,
-            hf_token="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",
+            hf_token=os.environ.get("HF_TOKEN", None),
             load_for_training=False,
         ).to(self.device, dtype=torch.bfloat16)
 

@@ -190,7 +190,7 @@ def main(_):
         # No policy server, load the model here
         vla = load_vla(
                 "/home/will/Research/steerable-vla/models/prism-dinosiglip-224px+mx-bridge+n1+b32+x7--saturn_bridge/checkpoints/step-060000-epoch-07-loss=0.0638.pt",
-                hf_token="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",
+                hf_token=os.environ.get("HF_TOKEN", None),
                 load_for_training=False,
             ).to(device, dtype=torch.bfloat16)
 
